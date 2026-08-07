@@ -28,15 +28,13 @@ export default async function handler(req, res) {
     if (req.method === "POST") {
         try {
             const data = req.body;
-            
-            // WhatsApp sends status updates in the statuses array
+
             const statuses = data?.entry?.[0]?.changes?.[0]?.value?.statuses;
-            
+
             if (!statuses || statuses.length === 0) {
                 return res.status(200).send("No status updates");
             }
 
-            // Process each status update
             for (const status of statuses) {
                 const messageId = status.id;
                 const statusType = status.status; // "sent", "delivered", "read", "failed"
@@ -107,4 +105,3 @@ export default async function handler(req, res) {
 
     return res.status(405).send("Method not allowed");
 }
-//force commit

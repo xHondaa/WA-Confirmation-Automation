@@ -9,6 +9,16 @@ const WHATSAPP_API_URL = `https://graph.facebook.com/v23.0/${process.env.WHATSAP
 // Media types that WhatsApp can send
 const MEDIA_TYPES = ['image', 'audio', 'video', 'document', 'sticker'];
 
+// Status hierarchy: only allow upgrades, never downgrades
+const STATUS_RANK = { pending: 0, sent: 1, delivered: 2, read: 3, failed: -1 };
+
+function shouldUpdateStatus(currentStatus, newStatus) {
+    if (newStatus === "failed") return true;
+    const current = STATUS_RANK[currentStatus] ?? -1;
+    const next = STATUS_RANK[newStatus] ?? -1;
+    return next > current;
+}
+
 // Download media from WhatsApp and upload to Firebase Storage
 async function downloadAndStoreMedia(mediaId, mediaType, from) {
     try {
@@ -215,6 +225,73 @@ export default async function handler(req, res) {
     if (req.method === "POST") {
         try {
             const data = req.body;
+
+            // ─── Handle status updates (sent/delivered/read/failed) ───
+            const statuses = data?.entry?.[0]?.changes?.[0]?.value?.statuses;
+            if (statuses && statuses.length > 0) {
+                for (const status of statuses) {
+                    const messageId = status.id;
+                    const statusType = status.status;
+                    const timestamp = status.timestamp;
+                    const recipientId = status.recipient_id;
+
+                    console.log(`📊 Status update: ${statusType} for message ${messageId} to ${recipientId}`);
+
+                    // Update whatsappMessages collection
+                    try {
+                        const snapshot = await db.collection("whatsappMessages")
+                            .where("message_id", "==", messageId)
+                            .limit(1)
+                            .get();
+
+                        if (!snapshot.empty) {
+                            const doc = snapshot.docs[0];
+                            const currentStatus = doc.data().status || "pending";
+
+                            if (shouldUpdateStatus(currentStatus, statusType)) {
+                                await doc.ref.update({
+                                    status: statusType,
+                                    status_updated_at: new Date(parseInt(timestamp) * 1000).toISOString(),
+                                });
+                                console.log(`✅ Updated message ${messageId} status: ${currentStatus} → ${statusType}`);
+                            }
+                        } else {
+                            console.warn(`⚠️ Message ${messageId} not found in whatsappMessages`);
+                        }
+                    } catch (err) {
+                        console.error(`❌ Failed to update status for ${messageId}:`, err);
+                    }
+
+                    // Update confirmations collection
+                    try {
+                        const confirmationsCol = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
+                        const confirmSnapshot = await db.collection(confirmationsCol)
+                            .where("message_id", "==", messageId)
+                            .limit(1)
+                            .get();
+
+                        if (!confirmSnapshot.empty) {
+                            const doc = confirmSnapshot.docs[0];
+                            const currentStatus = doc.data().message_status || "pending";
+
+                            if (shouldUpdateStatus(currentStatus, statusType)) {
+                                await doc.ref.update({
+                                    message_status: statusType,
+                                    status_updated_at: new Date(parseInt(timestamp) * 1000),
+                                });
+                                console.log(`✅ Updated confirmation message_status: ${currentStatus} → ${statusType}`);
+                            }
+                        }
+                    } catch (err) {
+                        console.warn("⚠️ Failed to update confirmation status:", err);
+                    }
+                }
+
+                // If this webhook only had statuses (no messages), return early
+                const message = data?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
+                if (!message) return res.status(200).send("OK");
+            }
+
             const message = data?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
             if (!message) return res.status(200).send("No messages");
 
