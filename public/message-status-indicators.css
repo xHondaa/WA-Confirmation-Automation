@@ -1,0 +1,76 @@
+/* WhatsApp-style message status indicators (checkmarks) */
+
+/* Status indicator container - place next to message timestamp */
+.message-status {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 4px;
+    vertical-align: middle;
+}
+
+/* Base checkmark icon using SVG */
+.message-status svg {
+    width: 16px;
+    height: 16px;
+}
+
+/* Pending - clock icon (grey) */
+.message-status.status-pending svg {
+    color: #8696a0;
+}
+
+/* Sent - single grey checkmark */
+.message-status.status-sent svg {
+    color: #8696a0;
+}
+
+/* Delivered - double grey checkmarks */
+.message-status.status-delivered svg {
+    color: #8696a0;
+}
+
+/* Read - double blue checkmarks */
+.message-status.status-read svg {
+    color: #53bdeb;
+}
+
+/* Failed - red error icon */
+.message-status.status-failed svg {
+    color: #ea0038;
+}
+
+/* ─── Example message bubble layout ─── */
+
+.message-bubble {
+    max-width: 65%;
+    padding: 6px 7px 8px 9px;
+    border-radius: 7.5px;
+    margin-bottom: 2px;
+    position: relative;
+    word-wrap: break-word;
+}
+
+.message-bubble.outbound {
+    background: #d9fdd3;
+    margin-left: auto;
+    border-top-right-radius: 0;
+}
+
+.message-bubble.inbound {
+    background: #ffffff;
+    margin-right: auto;
+    border-top-left-radius: 0;
+}
+
+.message-meta {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 2px;
+    margin-top: 2px;
+}
+
+.message-time {
+    font-size: 11px;
+    color: #667781;
+}

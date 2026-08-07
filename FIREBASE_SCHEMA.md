@@ -96,6 +96,23 @@ To receive status updates, configure the webhook in your WhatsApp Business API:
 
 The webhook will automatically update message statuses in Firebase when WhatsApp sends delivery/read receipts.
 
+**Status hierarchy protection:**
+The webhook enforces a status hierarchy (pending → sent → delivered → read) and will never downgrade a status. For example, if a message is already marked as "read", a late "delivered" webhook will be ignored. The "failed" status always applies regardless of current status.
+
+### Front-end Status Indicators
+CSS and JS for WhatsApp-style checkmark indicators are in `public/`:
+- `public/message-status-indicators.css` — Styles for status icons (grey/blue checkmarks)
+- `public/message-status-indicators.js` — SVG icons, helper functions, and Firebase real-time listener example
+
+**Status → Icon mapping:**
+| Status | Icon | Color |
+|---|---|---|
+| pending | 🕐 Clock | Grey |
+| sent | ✓ Single check | Grey |
+| delivered | ✓✓ Double check | Grey |
+| read | ✓✓ Double check | Blue (#53bdeb) |
+| failed | ⚠ Error | Red |
+
 ## Querying Examples
 
 ### Get all outbound messages for an order:
