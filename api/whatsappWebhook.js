@@ -369,7 +369,7 @@ export default async function handler(req, res) {
                             headers: { 'Content-Type': 'application/json' },
                             body: JSON.stringify({
                                 chat_id: chatId,
-                                text: `🔔 New WhatsApp Message\n\nFrom: +${from}\n${orderInfo}\nMessage: ${messagePreview}\n\nDashboard: https://lazybut-wa-dashboard.vercel.app/dashboard`,
+                                text: `🔔 ${orderNumber ? `#${orderNumber}` : 'No Order'}: ${messagePreview}\n\nFrom: +${from}\n\nDashboard: https://lazybut-wa-dashboard.vercel.app/dashboard`,
                                 parse_mode: 'HTML'
                             })
                         })
