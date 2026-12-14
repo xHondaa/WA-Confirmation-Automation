@@ -640,12 +640,15 @@ const variables = {
                         const body = "Your order has been canceled";
                         await sendTextMessageBeta(phone_e164, body, { type: 'text', order_number: orderNumber });
 
-                        // Existing support message
+                        // Notify support with cancellation template
                         try {
-                            const supportDigits = (process.env.SUPPORT_PHONE || "").replace(/[^0-9]/g, "");
-                            const supportBody = `Order cancellation request from customer ${from}.`;
-                            await sendTextMessageBeta(supportDigits, supportBody, { type: 'text', order_number: orderNumber });
-                            console.log(`📩 Notified support of cancellation for customer ${from}`);
+                            const supportPhone = process.env.SUPPORT_PHONE || "";
+                            const customerName = docData.name || "Customer";
+                            await sendWhatsappTemplate(supportPhone, "order_cancellation_request_en", {
+                                name: customerName,
+                                order_number: orderNumber
+                            });
+                            console.log(`📩 Sent cancellation request template to support for order #${orderNumber}`);
                         } catch (e) {
                             console.error("❌ Error notifying support:", e.response?.data || e);
                         }
@@ -708,11 +711,15 @@ const variables = {
                         await updateShopifyOrderTag(from, "🪦 Order Cancelled");
                         const body = "الاوردر اتلغى";
                         await sendTextMessageBeta(phone_e164, body, { type: 'text', order_number: orderNumber });
-                        // Notify support with current cancellation message
+                        // Notify support with cancellation template
                         try {
-                            const supportDigits = (process.env.SUPPORT_PHONE || "").replace(/[^0-9]/g, "");
-                            const supportBody = `Order cancellation request from customer ${from}.`;
-                            await sendTextMessageBeta(supportDigits, supportBody, { type: 'text', order_number: orderNumber });
+                            const supportPhone = process.env.SUPPORT_PHONE || "";
+                            const customerName = docData.name || "Customer";
+                            await sendWhatsappTemplate(supportPhone, "order_cancellation_request_en", {
+                                name: customerName,
+                                order_number: orderNumber
+                            });
+                            console.log(`📩 Sent cancellation request template to support for order #${orderNumber}`);
                         } catch (e) {
                             console.error("❌ Error notifying support (AR):", e.response?.data || e);
                         }
