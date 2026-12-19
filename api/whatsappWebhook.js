@@ -283,6 +283,15 @@ export default async function handler(req, res) {
                     const statusType = status.status;
                     const timestamp = status.timestamp;
                     const recipientId = status.recipient_id;
+                    // WhatsApp sends the reason with a "failed" status. Keep it so the
+                    // dashboard can show why a message was not sent.
+                    const err = statusType === "failed" ? (status.errors?.[0] || null) : null;
+                    const errorFields = err ? {
+                        error_code: err.code ?? null,
+                        error_title: err.title || null,
+                        error_message: err.error_data?.details || err.message || null,
+                    } : {};
+                    if (err) console.warn(`❌ Message ${messageId} failed: ${err.code} ${err.title} ${err.error_data?.details || ""}`);
 
                     console.log(`📊 Status update: ${statusType} for message ${messageId} to ${recipientId}`);
 
@@ -301,6 +310,7 @@ export default async function handler(req, res) {
                                 await doc.ref.update({
                                     status: statusType,
                                     status_updated_at: new Date(parseInt(timestamp) * 1000).toISOString(),
+                                    ...errorFields,
                                 });
                                 console.log(`✅ Updated message ${messageId} status: ${currentStatus} → ${statusType}`);
                             }
@@ -327,6 +337,7 @@ export default async function handler(req, res) {
                                 await doc.ref.update({
                                     message_status: statusType,
                                     status_updated_at: new Date(parseInt(timestamp) * 1000),
+                                    ...errorFields,
                                 });
                                 console.log(`✅ Updated confirmation message_status: ${currentStatus} → ${statusType}`);
                             }
