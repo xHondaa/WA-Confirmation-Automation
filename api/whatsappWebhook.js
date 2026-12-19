@@ -176,19 +176,68 @@ async function sendTextMessageBeta(to, body, meta = {}) {
     }
 }
 
-async function getLatestConfirmation(phone_e164) {
+// Find the confirmation doc for the exact message the customer replied to.
+// WhatsApp button replies carry context.id = the wamid of the message whose
+// button was tapped. We look that wamid up (confirmations.message_id first,
+// then whatsappMessages.message_id -> order_number) so a customer with two
+// open orders cancels/confirms the order they actually tapped on, not just
+// the newest one. Falls back to the newest confirmation when there is no
+// context (typed text) or the lookup finds nothing.
+async function findConfirmationByOrderNumber(COL, phone_e164, orderNumber) {
+    if (orderNumber == null || orderNumber === "") return null;
+    const candidates = [];
+    const asNum = Number(orderNumber);
+    if (!Number.isNaN(asNum)) candidates.push(asNum);
+    candidates.push(String(orderNumber));
+    for (const value of candidates) {
+        const snap = await db.collection(COL)
+            .where("phone_e164", "==", phone_e164)
+            .where("order_number", "==", value)
+            .orderBy("confirmation_sent_at", "desc")
+            .limit(1)
+            .get();
+        if (!snap.empty) return snap.docs[0];
+    }
+    return null;
+}
+
+async function resolveConfirmation(message, phone_e164) {
+    const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
+    const contextId = message?.context?.id || null;
+    if (contextId) {
+        try {
+            // 1) Reply to the original confirmation template
+            const direct = await db.collection(COL)
+                .where("message_id", "==", contextId)
+                .limit(1)
+                .get();
+            if (!direct.empty && direct.docs[0].data().phone_e164 === phone_e164) {
+                return { data: direct.docs[0].data() || {}, ref: direct.docs[0].ref, source: "context_confirmation" };
+            }
+            // 2) Reply to a follow-up template (cancellation, Arabic, shipping...)
+            const msgSnap = await db.collection("whatsappMessages")
+                .where("message_id", "==", contextId)
+                .limit(1)
+                .get();
+            const orderNumber = msgSnap.empty ? null : msgSnap.docs[0].data().order_number;
+            const doc = await findConfirmationByOrderNumber(COL, phone_e164, orderNumber);
+            if (doc) return { data: doc.data() || {}, ref: doc.ref, source: "context_message" };
+            console.warn(`⚠️ Reply context ${contextId} did not map to an order for ${phone_e164}, using newest`);
+        } catch (e) {
+            console.warn("⚠️ Failed to resolve reply context, using newest:", e);
+        }
+    }
     try {
-        const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
-        const snap = await db
-            .collection(COL)
+        const snap = await db.collection(COL)
             .where("phone_e164", "==", phone_e164)
             .orderBy("confirmation_sent_at", "desc")
             .limit(1)
             .get();
-        return snap.empty ? {} : (snap.docs[0].data() || {});
+        if (snap.empty) return { data: {}, ref: null, source: "none" };
+        return { data: snap.docs[0].data() || {}, ref: snap.docs[0].ref, source: "latest" };
     } catch (e) {
         console.warn("⚠️ Failed to fetch latest confirmation for", phone_e164, e);
-        return {};
+        return { data: {}, ref: null, source: "none" };
     }
 }
 
@@ -234,6 +283,15 @@ export default async function handler(req, res) {
                     const statusType = status.status;
                     const timestamp = status.timestamp;
                     const recipientId = status.recipient_id;
+                    // WhatsApp sends the reason with a "failed" status. Keep it so the
+                    // dashboard can show why a message was not sent.
+                    const err = statusType === "failed" ? (status.errors?.[0] || null) : null;
+                    const errorFields = err ? {
+                        error_code: err.code ?? null,
+                        error_title: err.title || null,
+                        error_message: err.error_data?.details || err.message || null,
+                    } : {};
+                    if (err) console.warn(`❌ Message ${messageId} failed: ${err.code} ${err.title} ${err.error_data?.details || ""}`);
 
                     console.log(`📊 Status update: ${statusType} for message ${messageId} to ${recipientId}`);
 
@@ -252,6 +310,7 @@ export default async function handler(req, res) {
                                 await doc.ref.update({
                                     status: statusType,
                                     status_updated_at: new Date(parseInt(timestamp) * 1000).toISOString(),
+                                    ...errorFields,
                                 });
                                 console.log(`✅ Updated message ${messageId} status: ${currentStatus} → ${statusType}`);
                             }
@@ -278,6 +337,7 @@ export default async function handler(req, res) {
                                 await doc.ref.update({
                                     message_status: statusType,
                                     status_updated_at: new Date(parseInt(timestamp) * 1000),
+                                    ...errorFields,
                                 });
                                 console.log(`✅ Updated confirmation message_status: ${currentStatus} → ${statusType}`);
                             }
@@ -307,16 +367,15 @@ export default async function handler(req, res) {
             // Raw button/text for exact Arabic match (do not lowercase)
             const rawInput = (buttonTitle || buttonId || textBody || "").trim();
 
+            // Which order is this reply about? (uses the tapped message, not just the newest order)
+            const resolved = await resolveConfirmation(message, phone_e164);
+            const ctxData = resolved.data || {};
+            console.log(`🔗 Reply from ${phone_e164} mapped to order #${ctxData.order_number || "?"} (${resolved.source})`);
+
             // Log every inbound message separately for analytics/traceability
             try {
                 // Get order_number from latest confirmation for this customer
-                let orderNumber = null;
-                try {
-                    const docData = await getLatestConfirmation(phone_e164);
-                    orderNumber = docData.order_number || null;
-                } catch (e) {
-                    console.warn("⚠️ Could not fetch order_number for inbound log:", e);
-                }
+                const orderNumber = ctxData.order_number || null;
 
                 // Check if message contains media and download/store it
                 let mediaData = null;
@@ -393,7 +452,7 @@ export default async function handler(req, res) {
                     const tester = getTestPhoneDigits();
                     const senderDigits = toDigits(from);
                     if (tester && tester !== senderDigits) {
-                        const docData = await getLatestConfirmation(phone_e164);
+                        const docData = ctxData;
                         const hasDoc = docData && Object.keys(docData).length > 0;
                         const lines = [
                             "[BETA INCOMING COPY]",
@@ -415,17 +474,7 @@ export default async function handler(req, res) {
             // Handle Arabic language switch
             if (rawInput === "تغيير اللغة الي العربية") {
                 try {
-                    const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
-
-                    // Fetch the latest confirmation context for this user
-                    const snap = await db
-                        .collection(COL)
-                        .where("phone_e164", "==", phone_e164)
-                        .orderBy("confirmation_sent_at", "desc")
-                        .limit(1)
-                        .get();
-
-                    const docData = snap.empty ? {} : (snap.docs[0].data() || {});
+                    const docData = ctxData;
 
 const variables = {
                         orderid: String(docData.order_number || ""),
@@ -482,15 +531,7 @@ const variables = {
             // Go back (EN): resend original confirmation template
             if (isGoBackEn) {
                 try {
-                    const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
-                    const snap = await db
-                        .collection(COL)
-                        .where("phone_e164", "==", phone_e164)
-                        .orderBy("confirmation_sent_at", "desc")
-                        .limit(1)
-                        .get();
-
-                    const docData = snap.empty ? {} : (snap.docs[0].data() || {});
+                    const docData = ctxData;
                     const variables = {
                         orderid: String(docData.order_number || ""),
                         name: (docData.name?.split(" ")[0] || docData.name || "Customer"),
@@ -508,15 +549,7 @@ const variables = {
             // Change back to English: resend English template with same variables
             if (isBackToEnglish) {
                 try {
-                    const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
-                    const snap = await db
-                        .collection(COL)
-                        .where("phone_e164", "==", phone_e164)
-                        .orderBy("confirmation_sent_at", "desc")
-                        .limit(1)
-                        .get();
-
-                    const docData = snap.empty ? {} : (snap.docs[0].data() || {});
+                    const docData = ctxData;
 const variables = {
                         orderid: String(docData.order_number || ""),
                         name: (docData.name?.split(" ")[0] || docData.name || "Customer"),
@@ -534,19 +567,12 @@ const variables = {
 
             if (isConfirm || isArConfirm) {
                 // Update Shopify order tag
-                await updateShopifyOrderTag(from, "✅ Order Confirmed");
+                await updateShopifyOrderTag(from, "✅ Order Confirmed", resolved.ref);
                 console.log(`✅ Order confirmed for customer ${from}`);
 
                 // Log a separate confirmation event with language and send shipping template
                 try {
-                    const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
-                    const snap = await db
-                        .collection(COL)
-                        .where("phone_e164", "==", phone_e164)
-                        .orderBy("confirmation_sent_at", "desc")
-                        .limit(1)
-                        .get();
-                    const docData = snap.empty ? {} : (snap.docs[0].data() || {});
+                    const docData = ctxData;
                     const language = isArConfirm ? "ar" : "en";
 
                     // Record confirmation event with language
@@ -575,16 +601,8 @@ const variables = {
             } else if (isInitCancelEn || isInitCancelAr) {
                 // Step 1: send the cancellation template (EN/AR)
                 try {
-                    const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
-                    const snap = await db
-                        .collection(COL)
-                        .where("phone_e164", "==", phone_e164)
-                        .orderBy("confirmation_sent_at", "desc")
-                        .limit(1)
-                        .get();
-
-                    if (!snap.empty) {
-                        const docData = snap.docs[0].data();
+                    if (resolved.ref) {
+                        const docData = ctxData;
 
                         const variables = {
                             orderid: String(docData.order_number || ""),
@@ -607,7 +625,7 @@ const variables = {
                 // Step 2 (EN): Cancel Order button inside the cancellation template
                 try {
                     // Pull latest confirmation for metadata
-                    const docData = await getLatestConfirmation(phone_e164);
+                    const docData = ctxData;
                     const orderId = docData.order_id;
                     const orderNumber = docData.order_number ? String(docData.order_number) : "";
 
@@ -636,7 +654,7 @@ const variables = {
                         await sendTextMessageBeta(phone_e164, body, { type: 'text', order_number: orderNumber });
                     } else {
                         // Not fulfilled → mark cancelled, notify support, and inform the customer
-                        await updateShopifyOrderTag(from, "🪦 Order Cancelled");
+                        await updateShopifyOrderTag(from, "🪦 Order Cancelled", resolved.ref);
                         const body = "Your order has been canceled";
                         await sendTextMessageBeta(phone_e164, body, { type: 'text', order_number: orderNumber });
 
@@ -659,14 +677,7 @@ const variables = {
             } else if (isArBack) {
                 // AR: Back inside cancellation → resend Arabic confirmation
                 try {
-                    const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
-                    const snap = await db
-                        .collection(COL)
-                        .where("phone_e164", "==", phone_e164)
-                        .orderBy("confirmation_sent_at", "desc")
-                        .limit(1)
-                        .get();
-                    const docData = snap.empty ? {} : (snap.docs[0].data() || {});
+                    const docData = ctxData;
                     const variables = {
                         orderid: String(docData.order_number || ""),
                         name: (docData.name?.split(" ")[0] || docData.name || "Customer"),
@@ -680,7 +691,7 @@ const variables = {
             } else if (isArCancelProceed) {
                 // AR: Cancel proceed inside cancellation template
                 try {
-                    const docData = await getLatestConfirmation(phone_e164);
+                    const docData = ctxData;
                     const orderId = docData.order_id;
                     const orderNumber = docData.order_number ? String(docData.order_number) : "";
 
@@ -708,7 +719,7 @@ const variables = {
                         const body = `للأسف طلبك اتشحن خلاص ومش بيتلغي أوتوماتيك، لو لسه حابب تلغي الطلب كلم خدمة العملاء من هنا.\n${link}`;
                         await sendTextMessageBeta(phone_e164, body, { type: 'text', order_number: orderNumber });
                     } else {
-                        await updateShopifyOrderTag(from, "🪦 Order Cancelled");
+                        await updateShopifyOrderTag(from, "🪦 Order Cancelled", resolved.ref);
                         const body = "الاوردر اتلغى";
                         await sendTextMessageBeta(phone_e164, body, { type: 'text', order_number: orderNumber });
                         // Notify support with cancellation template
@@ -730,7 +741,7 @@ const variables = {
             } else if (isArEdit) {
                 // AR: Edit inside cancellation template
                 try {
-                    const docData = await getLatestConfirmation(phone_e164);
+                    const docData = ctxData;
                     const orderNumber = docData.order_number ? String(docData.order_number) : "";
                     const supportDigits = (process.env.SUPPORT_PHONE || "").replace(/[^0-9]/g, "");
                     const txt = `عايز اعدل الطلب ${orderNumber ? `#${orderNumber}` : ""}`.trim();
@@ -743,7 +754,7 @@ const variables = {
             } else if (userInputLower === "edit order") {
                 // Edit Order: send link with prefilled text including order number
                 try {
-                    const docData = await getLatestConfirmation(phone_e164);
+                    const docData = ctxData;
                     const orderNumber = docData.order_number ? String(docData.order_number) : "";
                     const supportDigits = (process.env.SUPPORT_PHONE || "").replace(/[^0-9]/g, "");
                     const txt = `I want to edit Order #${orderNumber}`.trim();
@@ -758,17 +769,10 @@ const variables = {
                 try {
                     const supportDigits = (process.env.SUPPORT_PHONE || "").replace(/[^0-9]/g, "");
 
-                    // Fetch the latest order_number for this customer
+                    // Order number for the order this reply is about
                     let orderNumber = "";
                     try {
-                        const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
-                        const snap = await db
-                            .collection(COL)
-                            .where("phone_e164", "==", phone_e164)
-                            .orderBy("confirmation_sent_at", "desc")
-                            .limit(1)
-                            .get();
-                        const docData = snap.empty ? {} : (snap.docs[0].data() || {});
+                        const docData = ctxData;
                         orderNumber = docData.order_number ? String(docData.order_number) : "";
                     } catch (e) {
                         console.warn("⚠️ Could not fetch order_number for reschedule:", e);
@@ -815,14 +819,7 @@ const variables = {
                     // Optionally include order number in the event log (not needed in the link)
                     let orderNumber = "";
                     try {
-                        const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
-                        const snap = await db
-                            .collection(COL)
-                            .where("phone_e164", "==", phone_e164)
-                            .orderBy("confirmation_sent_at", "desc")
-                            .limit(1)
-                            .get();
-                        const docData = snap.empty ? {} : (snap.docs[0].data() || {});
+                        const docData = ctxData;
                         orderNumber = docData.order_number ? String(docData.order_number) : "";
                     } catch (e) {
                         console.warn("⚠️ Could not fetch order_number for talk-to-human:", e);

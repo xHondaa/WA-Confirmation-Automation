@@ -66,7 +66,10 @@ export async function tagShopifyOrder(orderId, tag) {
   }
 }
 
-export async function updateShopifyOrderTag(phone, tag) {
+// targetRef (optional): the exact confirmation doc the customer replied to.
+// When given, that order is tagged even if the customer has a newer open order.
+// Without it, falls back to the newest pending confirmation for the phone.
+export async function updateShopifyOrderTag(phone, tag, targetRef = null) {
   const shop = `${process.env.SHOPIFY_STORE}.myshopify.com`;
   const token = process.env.SHOPIFY_API_KEY;
   if (!shop || !token) {
@@ -80,31 +83,44 @@ export async function updateShopifyOrderTag(phone, tag) {
   console.log(`🔍 Looking for pending confirmation for phone: ${normPhone}`);
 
   try {
-    // 1) Find newest pending confirmation doc for this phone
-    const q = db
-      .collection(COL)
-      .where("phone_e164", "==", normPhone)
-      .where("status", "==", "pending")
-      .orderBy("confirmation_sent_at", "desc")
-      .limit(1);
+    // 1) Use the confirmation doc the customer replied to, else the newest pending one
+    let docRef = null;
+    if (targetRef) {
+      docRef = targetRef;
+      const targetDoc = await docRef.get();
+      const targetData = targetDoc.exists ? targetDoc.data() : null;
+      console.log(`🎯 Using replied-to order: ${targetData?.order_id} (order_number: ${targetData?.order_number}, status: ${targetData?.status})`);
+    } else {
+      const q = db
+        .collection(COL)
+        .where("phone_e164", "==", normPhone)
+        .where("status", "==", "pending")
+        .orderBy("confirmation_sent_at", "desc")
+        .limit(1);
 
-    const snap = await q.get();
-    if (snap.empty) {
-      console.log(`❌ No pending confirmation found for ${normPhone}`);
-      return;
+      const snap = await q.get();
+      if (snap.empty) {
+        console.log(`❌ No pending confirmation found for ${normPhone}`);
+        return;
+      }
+
+      const docData = snap.docs[0].data();
+      console.log(`✅ Found pending order: ${docData.order_id} (order_number: ${docData.order_number})`);
+      docRef = snap.docs[0].ref;
     }
 
-    const docData = snap.docs[0].data();
-    console.log(`✅ Found pending order: ${docData.order_id} (order_number: ${docData.order_number})`);
-
-    const docRef = snap.docs[0].ref;
+    // A replied-to order may already be confirmed (customer confirms, then cancels).
+    // Allow pending -> any, and confirmed -> cancelled. Never re-open a cancelled order.
+    const isCancelTag = tag.includes("Cancelled") || tag.includes("Cancel");
+    const claimable = (status) =>
+      status === "pending" || (targetRef && isCancelTag && status === "confirmed");
 
     // 2) Atomically claim: pending -> processing to prevent races
     const { orderId } = await db.runTransaction(async (tx) => {
       const doc = await tx.get(docRef);
       if (!doc.exists) throw new Error("confirmation_doc_missing");
       const data = doc.data();
-      if (data.status !== "pending") throw new Error("already_claimed");
+      if (!claimable(data.status)) throw new Error(`already_${data.status || "claimed"}`);
 
       tx.update(docRef, {
         status: "processing",
