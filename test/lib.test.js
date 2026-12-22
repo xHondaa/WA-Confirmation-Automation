@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import express from "express";
-import { normalizeE164 } from "../lib/phone.js";
+import { normalizeE164, orderPhone } from "../lib/phone.js";
 import { keepRawBody, requireSignature } from "../lib/verifyWebhook.js";
 
 test("phone numbers", () => {
@@ -40,4 +40,15 @@ test("signatures: right passes, wrong and missing are refused, no secret means n
     assert.equal(await hit("shopify", { "x-shopify-hmac-sha256": sign("other", "base64") }, body, alerts), 401);
     assert.equal(alerts.length, 1);
     assert.equal(await hit("meta", {}, body), 401);
+});
+
+test("the number on the order wins over the customer record", () => {
+    const customer = { phone: "+201000000009", default_address: { phone: "01000000008" } };
+    assert.equal(orderPhone({ customer, shipping_address: { phone: "01000000001" } }), "01000000001");
+    assert.equal(orderPhone({ customer, billing_address: { phone: "" }, shipping_address: { phone: null } }), "+201000000009");
+    assert.equal(orderPhone({}), null);
+});
+
+test("an extra 0 after +20 gives the same number as the reply", () => {
+    assert.equal(normalizeE164("+2001000000001"), normalizeE164("201000000001"));
 });

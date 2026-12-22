@@ -14,7 +14,7 @@ import axios from "axios";
 import crypto from "node:crypto";
 import db from "../firebaseAdmin.js";
 import { tagShopifyOrder } from "./updateShopify.js";
-import { phoneDigits } from "../lib/phone.js";
+import { orderPhone, phoneDigits } from "../lib/phone.js";
 import { alertTeam as telegram } from "../lib/telegram.js";
 import { parseCredit, pickOrder } from "../lib/instapayMatch.js";
 
@@ -58,8 +58,7 @@ function customerName(o) {
 }
 
 function customerPhone(o) {
-    const c = o.customer || {};
-    return phoneDigits(c.phone || c.default_address?.phone || o.phone || o.billing_address?.phone || o.shipping_address?.phone);
+    return phoneDigits(orderPhone(o));
 }
 
 // Did this customer send a photo on WhatsApp recently? (the payment screenshot)
