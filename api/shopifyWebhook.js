@@ -77,8 +77,28 @@ export default async function handler(req, res) {
     });
 }
 
+// WhatsApp is busy or unreachable, and the message was not accepted: safe to try again.
+function canRetry(err) {
+    const status = err.response?.status;
+    return status === 429 || status >= 500 || ["ENOTFOUND", "ECONNREFUSED", "EAI_AGAIN"].includes(err.code);
+}
+
+const RETRY_WAITS = [5e3, 30e3, 120e3];
+
+export async function withRetry(send, waits = RETRY_WAITS) {
+    for (let i = 0; ; i++) {
+        try {
+            return await send();
+        } catch (err) {
+            if (i >= waits.length || !canRetry(err)) throw err;
+            console.warn(`⚠️ WhatsApp send failed, trying again in ${waits[i] / 1000}s:`, err.message);
+            await new Promise((r) => setTimeout(r, waits[i]));
+        }
+    }
+}
+
 // Background processing function
-export async function processOrder({ orderId, orderNumber, phone, firstName, fullName, address, price }) {
+export async function processOrder({ orderId, orderNumber, phone, firstName, fullName, address, price }, waits = RETRY_WAITS) {
     const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
     const phone_e164 = normalizeE164(phone);
     if (!phone_e164) throw new Error("the phone number is not valid");
@@ -130,7 +150,7 @@ export async function processOrder({ orderId, orderNumber, phone, firstName, ful
 
     let result;
     try {
-        result = await sendWhatsappTemplate(phone_e164, "order_confirmation", variables);
+        result = await withRetry(() => sendWhatsappTemplate(phone_e164, "order_confirmation", variables), waits);
     } catch (err) {
         const reason = err.response?.data?.error;
         await ref.update({
