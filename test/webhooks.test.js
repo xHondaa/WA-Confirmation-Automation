@@ -32,11 +32,25 @@ test("a new order is saved, tagged and sent once, even when Shopify sends it twi
     assert.equal(net.tags[101], "⚠ Confirmation Pending");
 });
 
-test("a failed confirmation is marked failed and not sent again", async () => {
-    net.whatsappErrors = [500];
-    await assert.rejects(processOrder(order()), /WhatsApp error 500/);
+test("a busy WhatsApp is tried again, and the customer gets one message", async () => {
+    net.whatsappErrors = [500, 429];
+    await processOrder(order(), [0, 0, 0]);
+    assert.deepEqual(templates(), ["order_confirmation"]);
+    assert.equal(docs("orders")[0].message_status, "sent");
+});
+
+test("a refused confirmation is marked failed and not repeated", async () => {
+    net.whatsappErrors = [400];
+    await assert.rejects(processOrder(order(), [0, 0, 0]), /WhatsApp error 400/);
     assert.equal(docs("orders")[0].message_status, "failed");
     assert.equal(net.sent.length, 0);
+});
+
+test("it stops after 4 tries", async () => {
+    net.whatsappErrors = [500, 500, 500, 500];
+    await assert.rejects(processOrder(order(), [0, 0, 0]));
+    assert.equal(net.sent.length, 0);
+    assert.equal(net.whatsappErrors.length, 0);
 });
 
 test("confirm works, and Meta repeating the event changes nothing", async () => {
