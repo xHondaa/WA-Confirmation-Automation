@@ -1,15 +1,6 @@
 import fetch from "node-fetch";
 import db from "../firebaseAdmin.js";
-
-// Normalize phone to E.164 format (Egypt country code: +20)
-function normalizeE164(raw) {
-    if (!raw) return raw;
-    let s = String(raw).replace(/[^\d+]/g, "");
-    if (s.startsWith("+")) s = s.slice(1);
-    if (s.startsWith("0")) s = "20" + s.slice(1);
-    if (!s.startsWith("20")) s = "20" + s;
-    return "+" + s;
-}
+import { normalizeE164 } from "../lib/phone.js";
 
 // Update last_message_at timestamp on orders collection for pagination/sorting
 async function updateOrderLastMessageAt(orderNumber) {
@@ -40,6 +31,7 @@ export default async function sendTextMessage(req, res) {
         }
 
         const normalizedPhone = normalizeE164(phone);
+        if (!normalizedPhone) return res.status(400).json({ error: 'Phone is not valid' });
         const phoneDigits = normalizedPhone.replace(/[^0-9]/g, "");
 
         // Send message via WhatsApp API
