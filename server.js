@@ -10,21 +10,23 @@ import sendTemplate from "./api/sendTemplate.js";
 import instapayCredit from "./api/instapayCredit.js";
 import { auth } from "./firebaseAdmin.js";
 import { makeRequireTeam } from "./lib/requireTeam.js";
+import { keepRawBody, requireSignature } from "./lib/verifyWebhook.js";
 
 const app = express();
 const requireTeam = makeRequireTeam((token) => auth.verifyIdToken(token));
 
-// If you later add HMAC verification for Shopify, switch this route to express.raw
-// app.use("/api/shopifyWebhook", express.raw({ type: "application/json" }));
+const fromMeta = requireSignature("meta");
+const fromShopify = requireSignature("shopify");
+
 app.use(cors());
-app.use(express.json({ limit: "2mb" }));
+app.use(express.json({ limit: "5mb", verify: keepRawBody }));
 
 // Routes
 app.get("/api/whatsappWebhook", (req, res) => whatsappWebhook(req, res)); // GET verification (hub.challenge)
-app.post("/api/whatsappWebhook", (req, res) => whatsappWebhook(req, res));
+app.post("/api/whatsappWebhook", fromMeta, (req, res) => whatsappWebhook(req, res));
 app.get("/api/whatsappStatusWebhook", (req, res) => whatsappStatusWebhook(req, res)); // GET verification
-app.post("/api/whatsappStatusWebhook", (req, res) => whatsappStatusWebhook(req, res)); // Status updates
-app.post("/api/shopifyWebhook", (req, res) => shopifyWebhook(req, res));
+app.post("/api/whatsappStatusWebhook", fromMeta, (req, res) => whatsappStatusWebhook(req, res)); // Status updates
+app.post("/api/shopifyWebhook", fromShopify, (req, res) => shopifyWebhook(req, res));
 // Sending from the dashboard: signed-in team members only
 app.post("/api/sendTextMessage", requireTeam, (req, res) => sendTextMessage(req, res));
 app.post("/api/send-template", requireTeam, (req, res) => sendTemplate(req, res));

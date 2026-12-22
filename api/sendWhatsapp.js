@@ -1,15 +1,7 @@
 import axios from "axios";
 import db from "../firebaseAdmin.js";
+import { normalizeE164 } from "../lib/phone.js";
 
-// Normalize phone to E.164 format (Egypt country code: +20)
-function normalizeE164(raw) {
-    if (!raw) return raw;
-    let s = String(raw).replace(/[^\d+]/g, "");
-    if (s.startsWith("+")) s = s.slice(1);
-    if (s.startsWith("0")) s = "20" + s.slice(1);
-    if (!s.startsWith("20")) s = "20" + s;
-    return "+" + s;
-}
 
 // Order parameters explicitly to match the template placeholders
 // Include parameter_name for Meta named variables support

@@ -1,19 +1,9 @@
 import db from "../firebaseAdmin.js";
 import { sendWhatsappTemplate } from "./sendWhatsapp.js";
 import { tagShopifyOrder } from "./updateShopify.js";
-
-// Normalize phone to E.164 format (Egypt country code: +20)
-function normalizeE164(raw) {
-    if (!raw) return raw;
-    let s = String(raw).replace(/[^\d+]/g, "");
-    // Remove leading + for processing
-    if (s.startsWith("+")) s = s.slice(1);
-    // Egyptian numbers: if starts with 0, replace with 20
-    if (s.startsWith("0")) s = "20" + s.slice(1);
-    // If doesn't start with country code, assume Egypt (20)
-    if (!s.startsWith("20")) s = "20" + s;
-    return "+" + s;
-}
+import { claimEvent } from "../lib/once.js";
+import { normalizeE164 } from "../lib/phone.js";
+import { alertTeam } from "../lib/telegram.js";
 
 export default async function handler(req, res) {
     if (req.method !== "POST") return res.status(405).send("Method not allowed");
@@ -81,27 +71,52 @@ export default async function handler(req, res) {
         fullName,
         address,
         price
-    }).catch(err => console.error("❌ Background processing error:", err));
+    }).catch(err => {
+        console.error("❌ Background processing error:", err);
+        return alertTeam(`❌ Order #${orderNumber}: the bot could not send the confirmation (${err.message}). Please message the customer by hand.`);
+    });
+}
+
+// WhatsApp is busy or unreachable, and the message was not accepted: safe to try again.
+function canRetry(err) {
+    const status = err.response?.status;
+    return status === 429 || status >= 500 || ["ENOTFOUND", "ECONNREFUSED", "EAI_AGAIN"].includes(err.code);
+}
+
+const RETRY_WAITS = [5e3, 30e3, 120e3];
+
+export async function withRetry(send, waits = RETRY_WAITS) {
+    for (let i = 0; ; i++) {
+        try {
+            return await send();
+        } catch (err) {
+            if (i >= waits.length || !canRetry(err)) throw err;
+            console.warn(`⚠️ WhatsApp send failed, trying again in ${waits[i] / 1000}s:`, err.message);
+            await new Promise((r) => setTimeout(r, waits[i]));
+        }
+    }
 }
 
 // Background processing function
-async function processOrder({ orderId, orderNumber, phone, firstName, fullName, address, price }) {
+export async function processOrder({ orderId, orderNumber, phone, firstName, fullName, address, price }, waits = RETRY_WAITS) {
     const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations";
     const phone_e164 = normalizeE164(phone);
+    if (!phone_e164) throw new Error("the phone number is not valid");
 
-    // Check if order already exists (idempotency)
+    // Orders saved before "webhookEvents" existed
     const existing = await db.collection(COL)
         .where("order_id", "==", orderId)
         .limit(1)
         .get();
 
-    if (!existing.empty) {
+    // Two copies of the same Shopify event can arrive together. Only one gets through.
+    const claim = existing.empty ? await claimEvent(`shopify_order_${orderId}`) : null;
+    if (claim?.state !== "new") {
         console.log(`⚠️ Order ${orderId} already processed, skipping`);
         return;
     }
 
-    // Save to Firestore
-    await db.collection(COL).add({
+    const ref = await db.collection(COL).add({
         phone_e164,
         order_id: orderId,
         order_number: orderNumber,
@@ -114,57 +129,42 @@ async function processOrder({ orderId, orderNumber, phone, firstName, fullName, 
         message_status: "pending",
         status_updated_at: new Date(),
     });
+    await claim.finish();
 
-    // Build variables for WhatsApp template
+    if (process.env.MODE !== "production" && phone !== process.env.TEST_PHONE) {
+        console.log("DEV MODE: Skipped sending WhatsApp to", phone);
+        return;
+    }
+
+    // WhatsApp refuses a template with an empty variable
     const variables = {
         orderid: String(orderNumber),
         name: firstName,
-        address,
-        price
+        address: address || "N/A",
+        price: price || "0",
     };
 
-    const isProd = process.env.MODE === "production";
-    const testPhone = process.env.TEST_PHONE;
+    // Tag first. Tagging after the send can land on top of a customer who confirms fast,
+    // which leaves the order tagged both pending and confirmed.
+    await tagShopifyOrder(orderId, "⚠ Confirmation Pending");
 
-    let messageId = null;
-    if (isProd) {
-        const result = await sendWhatsappTemplate(phone, "order_confirmation", variables);
-        messageId = result?.messages?.[0]?.id;
-        console.log("✅ Sent WhatsApp confirmation to", phone);
-        tagShopifyOrder(orderId, "⚠ Confirmation Pending").catch(err =>
-            console.warn("⚠️ Failed to tag order:", err)
-        );
-    } else {
-        if (phone === testPhone) {
-            const result = await sendWhatsappTemplate(phone, "order_confirmation", variables);
-            messageId = result?.messages?.[0]?.id;
-            console.log("DEV MODE: Sent test WhatsApp to", phone);
-            tagShopifyOrder(orderId, "⚠ Confirmation Pending").catch(err =>
-                console.warn("⚠️ Failed to tag order:", err)
-            );
-        } else {
-            console.log("DEV MODE: Skipped sending WhatsApp to", phone);
-        }
+    let result;
+    try {
+        result = await withRetry(() => sendWhatsappTemplate(phone_e164, "order_confirmation", variables), waits);
+    } catch (err) {
+        const reason = err.response?.data?.error;
+        await ref.update({
+            message_status: "failed",
+            status_updated_at: new Date(),
+            error_code: reason?.code ?? null,
+            error_title: reason?.message || err.message,
+        }).catch((e) => console.warn("⚠️ Failed to save the send error:", e.message));
+        throw new Error(reason?.message || err.message);
     }
-
-    // Update confirmation with message_id
+    console.log(`✅ Sent WhatsApp confirmation for order #${orderNumber}`);
+    const messageId = result?.messages?.[0]?.id;
     if (messageId) {
-        try {
-            const snapshot = await db.collection(COL)
-                .where("phone_e164", "==", phone_e164)
-                .where("order_number", "==", orderNumber)
-                .orderBy("confirmation_sent_at", "desc")
-                .limit(1)
-                .get();
-
-            if (!snapshot.empty) {
-                await snapshot.docs[0].ref.update({
-                    message_id: messageId,
-                    message_status: "sent"
-                });
-            }
-        } catch (e) {
-            console.warn("⚠️ Failed to update message_id in confirmation:", e);
-        }
+        await ref.update({ message_id: messageId, message_status: "sent" })
+            .catch((e) => console.warn("⚠️ Failed to save message_id:", e.message));
     }
 }

@@ -1,18 +1,6 @@
 import axios from "axios";
 import db from "../firebaseAdmin.js"; // Firestore Admin SDK (already initialized)
-
-// Normalize phone to E.164 format (Egypt country code: +20)
-function normalizePhone(raw) {
-  if (!raw) return raw;
-  let s = String(raw).replace(/[^\d+]/g, "");
-  // Remove leading + for processing
-  if (s.startsWith("+")) s = s.slice(1);
-  // Egyptian numbers: if starts with 0, replace with 20
-  if (s.startsWith("0")) s = "20" + s.slice(1);
-  // If doesn't start with country code, assume Egypt (20)
-  if (!s.startsWith("20")) s = "20" + s;
-  return "+" + s;
-}
+import { normalizeE164 } from "../lib/phone.js";
 
 // Coerce Shopify order ID to numeric string (accepts gid://shopify/Order/123 or numeric)
 function coerceOrderId(id) {
@@ -69,18 +57,24 @@ export async function tagShopifyOrder(orderId, tag) {
 // targetRef (optional): the exact confirmation doc the customer replied to.
 // When given, that order is tagged even if the customer has a newer open order.
 // Without it, falls back to the newest pending confirmation for the phone.
+//
+// Returns { ok: true } or { ok: false, reason }. Reasons: "already_confirmed",
+// "already_cancelled", "already_processing", "no_order", or the Shopify error.
+// Callers must check it before telling the customer anything.
 export async function updateShopifyOrderTag(phone, tag, targetRef = null) {
   const shop = `${process.env.SHOPIFY_STORE}.myshopify.com`;
   const token = process.env.SHOPIFY_API_KEY;
   if (!shop || !token) {
     console.error("Missing SHOPIFY_STORE or SHOPIFY_API_KEY env vars");
-    return;
+    return { ok: false, reason: "missing_shopify_settings" };
   }
 
-  const normPhone = normalizePhone(phone);
+  const normPhone = normalizeE164(phone);
   const COL = process.env.CONFIRMATIONS_COLLECTION || "confirmations"; // configurable collection name
 
   console.log(`🔍 Looking for pending confirmation for phone: ${normPhone}`);
+
+  let claimed = null; // { ref, status } once we hold the order
 
   try {
     // 1) Use the confirmation doc the customer replied to, else the newest pending one
@@ -101,7 +95,7 @@ export async function updateShopifyOrderTag(phone, tag, targetRef = null) {
       const snap = await q.get();
       if (snap.empty) {
         console.log(`❌ No pending confirmation found for ${normPhone}`);
-        return;
+        return { ok: false, reason: "no_order" };
       }
 
       const docData = snap.docs[0].data();
@@ -112,15 +106,18 @@ export async function updateShopifyOrderTag(phone, tag, targetRef = null) {
     // A replied-to order may already be confirmed (customer confirms, then cancels).
     // Allow pending -> any, and confirmed -> cancelled. Never re-open a cancelled order.
     const isCancelTag = tag.includes("Cancelled") || tag.includes("Cancel");
-    const claimable = (status) =>
-      status === "pending" || (targetRef && isCancelTag && status === "confirmed");
+    // An order left on "processing" for 2 minutes means the bot stopped half way.
+    const claimable = ({ status, processing_started_at: started }) =>
+      status === "pending" ||
+      (targetRef && isCancelTag && status === "confirmed") ||
+      (status === "processing" && Date.now() - (started?.toMillis?.() ?? 0) > 2 * 60e3);
 
     // 2) Atomically claim: pending -> processing to prevent races
-    const { orderId } = await db.runTransaction(async (tx) => {
+    const { orderId, previous } = await db.runTransaction(async (tx) => {
       const doc = await tx.get(docRef);
       if (!doc.exists) throw new Error("confirmation_doc_missing");
       const data = doc.data();
-      if (!claimable(data.status)) throw new Error(`already_${data.status || "claimed"}`);
+      if (!claimable(data)) throw new Error(`already_${data.status || "claimed"}`);
 
       tx.update(docRef, {
         status: "processing",
@@ -128,8 +125,9 @@ export async function updateShopifyOrderTag(phone, tag, targetRef = null) {
         last_update_at: new Date(),
       });
 
-      return { orderId: coerceOrderId(data.order_id) };
+      return { orderId: coerceOrderId(data.order_id), previous: data.status === "processing" ? "pending" : data.status };
     });
+    claimed = { ref: docRef, status: previous };
 
     // 3) Fetch current order tags (optional but helps idempotency)
     const getRes = await axios.get(
@@ -189,13 +187,18 @@ export async function updateShopifyOrderTag(phone, tag, targetRef = null) {
     });
 
     console.log(`📝 Firebase status updated to: ${newStatus}`);
+    return { ok: true };
   } catch (error) {
     console.error("Error updating Shopify order tag:", error.response?.data || error.message || error);
 
-    // Best-effort: if we claimed a doc and failed later, record error state
-    try {
-      // We don't know docRef here if failure occurred before claim completes; so only update when known
-      // This catch block is primarily logging; state will remain processing/pending depending on failure point.
-    } catch {}
+    // Put the order back as it was, so the customer or the team can try again.
+    if (claimed) {
+      await claimed.ref.update({
+        status: claimed.status,
+        last_update_at: new Date(),
+        shopify_update: { ok: false, at: new Date(), tag, error: error.message || "unknown" },
+      }).catch((e) => console.error("Could not reset the order status:", e.message));
+    }
+    return { ok: false, reason: error.message || "unknown" };
   }
 }

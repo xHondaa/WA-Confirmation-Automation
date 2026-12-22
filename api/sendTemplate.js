@@ -3,7 +3,7 @@ import db from "../firebaseAdmin.js";
 
 export default async function sendTemplate(req, res) {
     try {
-        const { phone, templateName, variables, order_number } = req.body;
+        const { phone, templateName, variables, order_number, languageCode } = req.body;
 
         if (!phone || !templateName) {
             return res.status(400).json({ error: 'Phone and templateName required' });
@@ -18,7 +18,7 @@ export default async function sendTemplate(req, res) {
             type: 'template',
             template: {
                 name: templateName,
-                language: { code: 'en' }
+                language: { code: languageCode || 'en' }
             }
         };
 

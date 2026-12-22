@@ -14,6 +14,8 @@ import axios from "axios";
 import crypto from "node:crypto";
 import db from "../firebaseAdmin.js";
 import { tagShopifyOrder } from "./updateShopify.js";
+import { phoneDigits } from "../lib/phone.js";
+import { alertTeam as telegram } from "../lib/telegram.js";
 import { parseCredit, pickOrder } from "../lib/instapayMatch.js";
 
 const PAID_TAG = "💸 InstaPay Paid";
@@ -25,14 +27,6 @@ function secretOk(given) {
     if (!want || !given) return false;
     const a = Buffer.from(String(given)), b = Buffer.from(want);
     return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
-
-function phoneDigits(raw) {
-    if (!raw) return null;
-    let s = String(raw).replace(/[^\d]/g, "");
-    if (s.startsWith("0")) s = "20" + s.slice(1);
-    if (!s.startsWith("20")) s = "20" + s;
-    return s;
 }
 
 function shopify() {
@@ -83,15 +77,6 @@ async function sentScreenshot(digits) {
         console.warn("⚠️ InstaPay: screenshot lookup failed:", e.message);
         return false;
     }
-}
-
-async function telegram(text) {
-    const token = process.env.TELEGRAM_BOT_TOKEN, ids = (process.env.TELEGRAM_CHAT_ID || "").split(",").map(s => s.trim()).filter(Boolean);
-    if (!token || !ids.length) return;
-    await Promise.all(ids.map(chat_id => fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_id, text: `${text}\n\nDashboard: https://lazybut-wa-dashboard.vercel.app/dashboard` }),
-    }).catch(e => console.warn("⚠️ Telegram failed:", e.message))));
 }
 
 // Free text only reaches the customer inside WhatsApp's 24h window (true when they just sent the screenshot).
