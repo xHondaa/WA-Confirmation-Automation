@@ -341,13 +341,11 @@ const CANCEL_TEXT = {
         prefill: (n) => `I want to cancel my order#${n}`,
         shipped: (link) => `Unfortunately your order has already been shipped and can't be automatically cancelled, if you still wish to cancel your order please contact our customer support from here ${link}`,
         done: "Your order has been canceled",
-        received: "We got your request to cancel. Our team will check it and get back to you here.",
     },
     ar: {
         prefill: (n) => `عايز الغي الاوردر، رقم الاوردر ${n}`,
         shipped: (link) => `للأسف طلبك اتشحن خلاص ومش بيتلغي أوتوماتيك، لو لسه حابب تلغي الطلب كلم خدمة العملاء من هنا.\n${link}`,
         done: "الاوردر اتلغى",
-        received: "وصلنا طلبك بإلغاء الاوردر. فريقنا هيراجعه ويرد عليك هنا.",
     },
 };
 
@@ -362,6 +360,7 @@ async function isShipped(orderId) {
 }
 
 // The customer tapped the final cancel button. Only say "canceled" once Shopify has it.
+// When it fails, the customer gets nothing and the team is asked to reply.
 async function cancelOrder(from, resolved, lang) {
     const text = CANCEL_TEXT[lang];
     const order = resolved.data || {};
@@ -386,7 +385,6 @@ async function cancelOrder(from, resolved, lang) {
     if (problem) {
         console.error(`❌ Cancel failed for order #${orderNumber}:`, problem);
         await alertTeam(`⚠️ +${from} asked to cancel order ${orderNumber ? `#${orderNumber}` : "(none found)"}, but the bot could not do it (${problem}). Please cancel it by hand and reply.`);
-        await reply(text.received);
         return;
     }
 

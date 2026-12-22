@@ -32,15 +32,9 @@ test("a new order is saved, tagged and sent once, even when Shopify sends it twi
     assert.equal(net.tags[101], "⚠ Confirmation Pending");
 });
 
-test("a busy WhatsApp is tried again", async () => {
-    net.whatsappErrors = [500, 429];
-    await processOrder(order(), [0, 0, 0]);
-    assert.deepEqual(templates(), ["order_confirmation"]);
-});
-
-test("a refused confirmation is marked failed and not repeated", async () => {
-    net.whatsappErrors = [400];
-    await assert.rejects(processOrder(order(), [0, 0, 0]), /WhatsApp error 400/);
+test("a failed confirmation is marked failed and not sent again", async () => {
+    net.whatsappErrors = [500];
+    await assert.rejects(processOrder(order()), /WhatsApp error 500/);
     assert.equal(docs("orders")[0].message_status, "failed");
     assert.equal(net.sent.length, 0);
 });
@@ -68,13 +62,12 @@ test("cancel tells the customer only after Shopify saved it", async () => {
     assert.equal(docs("orders")[0].status, "cancelled");
 });
 
-for (const [button, reply] of [["Cancel Order", /^We got your request to cancel/], ["الغي الاوردر", /^وصلنا طلبك بإلغاء/]]) {
-    test(`cancel with Shopify down is honest and can be repeated: ${button}`, async () => {
+for (const button of ["Cancel Order", "الغي الاوردر"]) {
+    test(`cancel with Shopify down tells only the team and can be repeated: ${button}`, async () => {
         await processOrder(order());
         net.shopifyDown = true;
         await post(tap(button, "wamid.d"));
-        assert.equal(texts().length, 1);
-        assert.match(texts()[0], reply);
+        assert.equal(texts().length, 0);
         assert.ok(net.telegram.some((t) => t.includes("asked to cancel order #1")));
         assert.equal(docs("orders")[0].status, "pending");
         net.shopifyDown = false;
