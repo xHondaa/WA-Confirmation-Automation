@@ -2,7 +2,7 @@ import db from "../firebaseAdmin.js";
 import { sendWhatsappTemplate } from "./sendWhatsapp.js";
 import { tagShopifyOrder } from "./updateShopify.js";
 import { claimEvent } from "../lib/once.js";
-import { normalizeE164 } from "../lib/phone.js";
+import { normalizeE164, orderPhone } from "../lib/phone.js";
 import { alertTeam } from "../lib/telegram.js";
 
 export default async function handler(req, res) {
@@ -28,13 +28,7 @@ export default async function handler(req, res) {
     const fullName = `${firstName} ${lastName}`.trim();
 
     // Extract phone
-    const phone =
-        customer.phone ||
-        customer.default_address?.phone ||
-        order.phone ||
-        order.billing_address?.phone ||
-        order.shipping_address?.phone ||
-        null;
+    const phone = orderPhone(order);
 
     if (!phone) {
         console.warn("⚠️ No phone number found for order", order.id);
